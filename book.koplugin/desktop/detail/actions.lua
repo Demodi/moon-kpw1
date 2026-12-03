@@ -108,7 +108,8 @@ end
 --- 整本书源的未下载书（WebDAV、moon）：入队只落盘不开书，openBookAsync 负责下载并登记路径。
 function Detail:downloadBook()
     if self.closed then return end
-    if not require("ui/network/manager"):isConnected() then
+    -- KPW1 混合兼容：与闸门同一套链路判定，避免「Wi-Fi 连着却提示请先连接」。
+    if not require("http.reachability").linkUp() then
         Toast:new{ text = _("网络不可用，请先连接 Wi-Fi"), timeout = 3 }:show()
         return
     end
