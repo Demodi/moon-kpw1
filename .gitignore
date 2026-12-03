@@ -1,0 +1,39 @@
+# IDE
+.idea/
+*.iml
+
+# 备份与本地运行时数据
+*.bak
+# 模拟器 .moon 数据目录软链（指向 koreader-emulator/.../.moon）
+/moon
+
+# KOReader 外部库（本机克隆，不纳入版本控制；内部一切更改一律忽略）
+/koreader/
+# 模拟器配置目录软链 → koreader/.../koreader（真实数据，测试不许碰）
+/config
+# 离线测试沙箱数据目录（tests/run.sh 自建：配置、sqlite、缓存全落这里）
+/test/
+# 本地测试 WebDAV 数据目录（tools/webdav.sh）
+/webdav/
+.env
+# 项目级 MCP 配置（含 token）
+/.cursor/mcp.json
+
+# Agent instructions (local only)
+AGENTS.md
+
+# 本地设计笔记与工作文档（spec / map / issues / PR 说明，一律不提交）
+/.scratch/
+# 术语表：本地协作笔记，不提交
+/GLOSSARY.md
+# 本地审计报告，不纳入版本控制
+/CODE_AUDIT_REPORT.md
+
+# 拼音整库仅 Release 分发，勿提交（分片在 assets/pinyin/）
+/assets/pinyin/dictionary.sqlite3
+
+# 宣传海报产物（不进交付物）
+/posters/
+
+# 宣传物料工作区（海报等，不进交付物）
+/skills-workspace/
