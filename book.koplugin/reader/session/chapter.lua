@@ -35,21 +35,71 @@ local chapter_session
 ---@type { cancel: fun() }|nil
 local prefetch_job
 local transition_notice
+local notice_tick
+local notice_shown = false
+
+-- KPW1 边界乒乓抑制：章末 onEndOfBook(+1) 切到下一章后，若落脚在下一章首，
+-- 一次「往前翻」会被 wrapBoundary 判成章首回切(-1)，落到上一章末页；末页又立刻
+-- 触发 onEndOfBook(+1)，于是 A末↔B首 反复 switchDocument（实测 40s 内重建 6 次
+-- ReaderUI，每次 Koobone init + 重新载入 cbz，是"看起来像重启"的真凶，也是内存峰值元凶）。
+-- 记住最近一次切章的方向与时间；紧接着的反向边界切章在短窗内直接吞掉，打断循环。
+-- 只作用于"自动边界切章"，用户手点目录跳转（gotoChapter）不走这里，不受影响。
+local last_boundary_step       -- { from_idx, to_idx, at = os.time() }
+-- 窗口取 20s：实测乒乓节奏 6~14s（切章加载 + 落地 + 下一次翻页），3s 挡不住。
+-- 判定本身要求精确回到上一跳的出发章，正常"读完一章再回看"远超 20s，不受影响。
+local BOUNDARY_GUARD_SECS = 20
+
+-- KPW1 混合兼容：从 v5.4 补回切章提示惰性化。缓存命中的切章几百毫秒内完成，
+-- 没必要先弹提示再整屏刷一次：KPW1 上一次整屏重绘中位 650ms，每章都白等一屏。
+local NOTICE_DELAY = 0.4
+
+local function settingsNoticeEnabled()
+    return require("utils.settings").get("reader").chapter_switch_notice ~= false
+end
+
+local function cancelNoticeTick()
+    if not notice_tick then return end
+    require("ui/uimanager"):unschedule(notice_tick)
+    notice_tick = nil
+end
 
 local function closeTransitionNotice()
+    cancelNoticeTick()
+    notice_shown = false
     if transition_notice then
         require("ui/uimanager"):close(transition_notice)
         transition_notice = nil
     end
 end
 
-local function showTransitionNotice()
-    closeTransitionNotice()
-    if require("utils.settings").get("reader").chapter_switch_notice == false then return end
+local function showTransitionNoticeNow()
+    if notice_shown then return end
+    notice_shown = true
+    if not settingsNoticeEnabled() then return end
     transition_notice = require("ui.themes.widgets.toast"):new{
         text = _("正在切换章节，请稍候…"),
     }
     require("ui/uimanager"):show(transition_notice)
+end
+
+-- 只有真正慢下来（>NOTICE_DELAY）才弹提示；快速切完的章节全程零打扰。
+local function armTransitionNotice()
+    closeTransitionNotice()
+    if not settingsNoticeEnabled() then return end
+    local UIManager = require("ui/uimanager")
+    if not UIManager.scheduleIn then
+        -- 拿不到定时器就退回旧行为：立刻弹，至少不会把提示弄丢。
+        showTransitionNoticeNow()
+        return
+    end
+    local tick
+    tick = function()
+        if notice_tick ~= tick then return end
+        notice_tick = nil
+        require("ui.guard").call("chapter notice", showTransitionNoticeNow)
+    end
+    notice_tick = tick
+    UIManager:scheduleIn(NOTICE_DELAY, tick)
 end
 
 --- 取消在途的后续章预取任务。
@@ -166,6 +216,16 @@ end
 local function schedulePrefetch(chapter)
     cancelPrefetch()
     if not chapter or chapter.request or chapter.target or chapter.switching then return end
+    -- KPW1 混合兼容：从 v5.4 补回内核断网阀门——链路没连上就一次都不预取。
+    -- 判定在内核调度层，5 个源统一生效；闸门缺失 / 取状态抛错一律按「放行」处理，
+    -- 绝不让阀门自身异常掐死预取。用户手点翻章仍正常前台取章。
+    local reachable = true
+    local ok_reach, reach = pcall(require, "http.reachability")
+    if ok_reach and reach and type(reach.linkUp) == "function" then
+        local ok_link, up = pcall(reach.linkUp)
+        if ok_link then reachable = (up ~= false) end
+    end
+    if not reachable then return end
     local identity = chapter.identity
     local source = identity and identity.source
     if not source or not identity.chapter_idx
@@ -370,11 +430,14 @@ end
 ---@param opts { within: number|nil, direction: "prev"|"next"|nil, xpointer: string|nil }
 local function requestChapter(chapter, idx, opts)
     cancelPrefetch()
-    showTransitionNotice()
+    armTransitionNotice()
     local identity = chapter.identity
     if not identity then return end
     local source = identity.source
     if not source then return end
+    -- 记下这次切章的起止章，供 onChapterBoundary 做乒乓抑制（目录跳转 opts.direction 为 nil，不记）。
+    last_boundary_step = opts and opts.direction
+        and { from_idx = tonumber(identity.chapter_idx), to_idx = idx, at = os.time() } or nil
     -- 切章 = 取章（网络 / 缓存）+ switchDocument（同步阻塞）；之后 ReaderReady 自己有 reader.ready 一段。
     local span = require("utils.perf").begin("chapter.switch")
     chapter.request = source:openBookAsync(identity, { chapter_idx = idx }, function(path, err, meta)
@@ -410,7 +473,10 @@ local function requestChapter(chapter, idx, opts)
         -- 先把提示实际刷到屏幕，再让出一个 tick 启动 KOReader 的阻塞式 HTML 打开。
         -- 直接调用 switchDocument 会立刻被 ReaderUI 的 invisible opening message 覆盖，
         -- 用户看不到“正在切换”提示。
-        if UIManager.forceRePaint then
+        -- KPW1 混合兼容：提示没弹（400ms 内切完的快路径）时这行纯属白刷一整屏，
+        -- 跳过；计时器一并撤掉，马上要阻塞打开新文档，晚到的提示也没机会画出来。
+        cancelNoticeTick()
+        if notice_shown and UIManager.forceRePaint then
             UIManager:forceRePaint()
         end
         UIManager:nextTick(function()
@@ -572,6 +638,20 @@ function Chapter.onChapterBoundary(session, delta)
     local current = tonumber(session.identity.chapter_idx)
     if not current then return false end
     local target = current + delta
+
+    -- KPW1 边界乒乓抑制：上一跳 A(from)→B(to)，落脚 B 后立刻反向边界切回 target==A，
+    -- 且 current==B——这是"章末 +1 / 章首 -1"互殴，不是用户真实意图。短窗内吞掉，
+    -- 打断 A末↔B首 反复重建 ReaderUI。正常阅读"读完一章再往回翻"不会在几秒内精确
+    -- 命中 (current==上次to 且 target==上次from)，不受影响。目录跳转也不走这里。
+    local step = last_boundary_step
+    if step and current == step.to_idx and target == step.from_idx
+        and (os.time() - step.at) <= BOUNDARY_GUARD_SECS then
+        last_boundary_step = nil
+        logger.info("chapter boundary ping-pong suppressed", current, "->", target)
+        return true   -- 已处理：吞掉这次边界事件，不切章、也不弹读完框
+    end
+    last_boundary_step = nil
+
     if target > #chapter.toc then Chapter.refreshTocIfNeeded(session) end
     if target < 1 or target > #chapter.toc then return false end
     requestChapter(chapter, target, {
