@@ -60,15 +60,42 @@ end
 ---@return ChapterCacheRange|nil
 function Cache.rangeOf(kind, pos)
     if kind == "all" then return nil end
+    local chapter_idx = pos and tonumber(pos.chapter_idx)
+    -- KPW1 省空间：读到本章末尾时，本章已算读过，缓存起点顺延一章。
+    -- chapter_fraction 是本章内 0~1 的阅读比例（reader/session/toc.lua）。
+    local within = pos and tonumber(pos.chapter_fraction)
+    if chapter_idx and within and within >= 0.9 then
+        chapter_idx = chapter_idx + 1
+    end
     local range = {
-        chapter_idx = pos and pos.chapter_idx,
+        chapter_idx = chapter_idx,
         fraction = pos and pos.fraction,
     }
     if kind ~= "end" then range.count = tonumber(kind) end
     return range
 end
 
-local NEXT_COUNTS = { 5, 10, 50, 100, 200 }
+local NEXT_COUNTS = { 1, 3, 5, 10, 50, 100, 200 }
+local MAX_CUSTOM_COUNT = 9999
+
+-- 自定义章数：KPW1 上一次下太多章既占内存又占存储，允许 1 章起步。
+local function promptCustomCount(current, apply)
+    require("ui.themes.widgets.input"):new{
+        title = _("自定义章数"),
+        fields = {
+            { text = tostring(current or 1), input_type = "number", hint = T("1 - %1", MAX_CUSTOM_COUNT) },
+        },
+        ok_text = _("确定"),
+        validate = function(value)
+            local n = tonumber(value)
+            return n ~= nil and n >= 1 and n <= MAX_CUSTOM_COUNT
+        end,
+        callback = function(value)
+            local n = tonumber(value)
+            if n and n >= 1 and n <= MAX_CUSTOM_COUNT then apply(math.floor(n)) end
+        end,
+    }:show()
+end
 
 --- 选择缓存范围：居中表单，选好后点「开始」才入队。
 --- 源支持段评时多一个开关；打开后在开关下给一句风控说明。
@@ -82,7 +109,7 @@ function Cache.chooseRange(book, fallback_source, with_reviews)
     local kind = "all"
     require("ui.themes.widgets.settings"):new{
         title = _("缓存章节"),
-        items = function()
+        items = function(page)
             local items = {}
             if can_reviews then
                 items[#items + 1] = {
@@ -106,11 +133,19 @@ function Cache.chooseRange(book, fallback_source, with_reviews)
             for _i, n in ipairs(NEXT_COUNTS) do
                 ranges[#ranges + 1] = { value = tostring(n), text = T(_("往后 %1 章"), n) }
             end
+            ranges[#ranges + 1] = { value = "custom", text = _("自定义章数…") }
             items[#items + 1] = {
                 title = _("缓存范围"),
                 items = ranges,
                 current = kind,
                 on_select = function(value)
+                    if value == "custom" then
+                        promptCustomCount(tonumber(kind), function(n)
+                            kind = tostring(n)
+                            if page and page.updateView then page:updateView() end
+                        end)
+                        return false
+                    end
                     kind = value
                 end,
             }
