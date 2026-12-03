@@ -50,6 +50,19 @@ local DROP_INNER = {
     frameset = true, video = true, audio = true, source = true, canvas = true,
 }
 
+-- 大小写不敏感的闭合标签模式：替代 html:lower() 整串拷贝（KPW1 内存峰值优化）。
+-- 只在真遇到 DROP_INNER 开标签时才扫描，且扫描不产生与原文等长的临时字符串。
+local function ciChar(c)
+    if c:match("%a") then return "[" .. c:lower() .. c:upper() .. "]" end
+    return c
+end
+local DROP_CLOSE_PATTERN = {}
+for name in pairs(DROP_INNER) do
+    local pattern = {}
+    for i = 1, #name do pattern[i] = ciChar(name:sub(i, i)) end
+    DROP_CLOSE_PATTERN[name] = "</" .. table.concat(pattern) .. "%s*>"
+end
+
 local BLOCK_HTML_TAGS = {
     p = true, div = true, table = true, thead = true, tbody = true, tfoot = true,
     tr = true, pre = true, ul = true, ol = true, blockquote = true, hr = true,
@@ -457,7 +470,7 @@ end
 ---@return string
 local function sanitizeHtml(html, opts)
     local i, n, out = 1, #html, {}
-    local lower_html, code_depth, a_stack = nil, 0, {}
+    local code_depth, a_stack = 0, {}
     while i <= n do
         local lt = html:find("<", i, true)
         if not lt then
@@ -511,8 +524,7 @@ local function sanitizeHtml(html, opts)
                         if closing == "/" then
                             i = gt + 1
                         else
-                            lower_html = lower_html or html:lower()
-                            local _s, e = lower_html:find("</" .. name .. "%s*>", gt + 1)
+                            local _s, e = html:find(DROP_CLOSE_PATTERN[name], gt + 1)
                             i = e and (e + 1) or (n + 1)
                         end
                         out[#out + 1] = xmlEscape("<" .. (closing == "/" and "/" or "") .. name .. ">")

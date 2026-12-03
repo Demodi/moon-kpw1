@@ -403,13 +403,27 @@ end
 --- HTML 是否仍含未内联的远程 http(s) 图片 src。
 ---@param s string|nil
 ---@return boolean
+-- 大小写不敏感模式：替代 s:lower() 整块拷贝。
+-- 本函数被章节就绪检查逐 64KB 块调用，旧实现每块额外产生 64KB 临时字符串。
+local function ciChar(c)
+    if c:match("%a") then return "[" .. c:lower() .. c:upper() .. "]" end
+    return c
+end
+local function ciPattern(word)
+    local out = {}
+    for i = 1, #word do out[i] = ciChar(word:sub(i, i)) end
+    return table.concat(out)
+end
+local REMOTE_SRC_PREFIX = ciPattern("src") .. "%s*=%s*[\"']%s*"
+local REMOTE_SRC_HTTP = REMOTE_SRC_PREFIX .. ciPattern("http") .. "[sS]?://"
+local REMOTE_SRC_SCHEMELESS = REMOTE_SRC_PREFIX .. "//"
+
 function Text.hasRemoteImageSrc(s)
     if type(s) ~= "string" then
         return false
     end
-    local lower = s:lower()
-    return lower:find([[src%s*=%s*["']%s*https?://]]) ~= nil
-        or lower:find([[src%s*=%s*["']%s*//]]) ~= nil
+    return s:find(REMOTE_SRC_HTTP) ~= nil
+        or s:find(REMOTE_SRC_SCHEMELESS) ~= nil
 end
 
 --- 流式检查文件是否含远程图片；空文件或打不开返回 nil。
