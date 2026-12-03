@@ -352,7 +352,7 @@ function StatsDB.add(row, status)
         -- 本地逐页 / 压缩行缺字段时按一页算，沿用旧口径。
         event_count = math.max(1, tonumber(row.event_count) or 1)
     end
-    return DB.exec(
+    local ok = DB.exec(
         [[INSERT INTO reading_stats (
             source_id, stable_id, record_type, page, start_time, duration, total_pages,
             chapter_idx, chapter_fraction, sync_status, event_count, last_time
@@ -372,6 +372,10 @@ function StatsDB.add(row, status)
         event_count,
         tonumber(row.last_time) or 0
     ) ~= nil
+    -- 任何 reading_stats 写入都让首页 daily 缓存失效：本地每 60s 批量落库、
+    -- 关书最终 flush、远程同步拉取都走这里。不清会出现"读完回书架数字还是旧的"。
+    if ok then StatsDB.invalidateDailyCache() end
+    return ok
 end
 
 --- 列出指定源的待上传统计。
@@ -930,8 +934,115 @@ end
 ---@param start_ts number|nil 与 end_ts 同给时只聚合 [start_ts, end_ts)，走 (source_id, start_time) 索引
 ---@param end_ts number|nil
 ---@return table[] rows { ymd, seconds, pages }（按日期升序）
+-- ── 首页统计降频 ────────────────────────────────────────────────
+-- stats / heatmap / tiles 三个首页组件每次激活都会调 dailyBySource，
+-- 底层 mergedDailyRows 是对 reading_stats 的全表聚合（CTE + UNION + date()）。
+-- 这里做进程内 1 小时缓存：同参数直接复用，避免退出回书架时连算三遍。
+-- 键按小时桶归一化：tiles 传的是 os.time()±N 天，不归一化就永远命中不了。
+local DAILY_CACHE_TTL = 3600
+local DAILY_CACHE_MAX = 16
+local daily_cache = {}
+local daily_order = {}
+
+local function dailyCacheBucket(ts)
+    if ts == nil then return "all" end
+    local n = tonumber(ts)
+    if not n then return "all" end
+    return tostring(math.floor(n / DAILY_CACHE_TTL) * DAILY_CACHE_TTL)
+end
+
+local function dailyCacheKey(source_id, start_ts, end_ts)
+    local ids = {}
+    if type(source_id) == "table" then
+        for i = 1, #source_id do ids[#ids + 1] = tostring(source_id[i]) end
+    else
+        ids[1] = tostring(source_id)
+    end
+    table.sort(ids)
+    return table.concat(ids, ",") .. "|" .. dailyCacheBucket(start_ts) .. "|" .. dailyCacheBucket(end_ts)
+end
+
+-- 返回副本，防止调用方改行表污染缓存（行表很浅，复制成本远小于 SQL）。
+local function copyDailyRows(rows)
+    local out = {}
+    for i = 1, #rows do
+        local src, dst = rows[i], {}
+        for k, v in pairs(src) do dst[k] = v end
+        out[i] = dst
+    end
+    return out
+end
+
 function StatsDB.dailyBySource(source_id, start_ts, end_ts)
-    return mergedDailyRows(source_id, start_ts, end_ts)
+    local key = dailyCacheKey(source_id, start_ts, end_ts)
+    local now = os.time()
+    local hit = daily_cache[key]
+    if hit and (now - hit.at) >= 0 and (now - hit.at) < DAILY_CACHE_TTL then
+        return copyDailyRows(hit.rows)
+    end
+    local rows = mergedDailyRows(source_id, start_ts, end_ts)
+    if not daily_cache[key] then
+        -- 只淘汰最旧的一条：缓存满时全清会让三个组件同一时刻重算，反而制造卡顿尖峰。
+        while #daily_order >= DAILY_CACHE_MAX do
+            local oldest = table.remove(daily_order, 1)
+            daily_cache[oldest] = nil
+        end
+        daily_order[#daily_order + 1] = key
+    end
+    daily_cache[key] = { at = now, rows = rows }
+    return copyDailyRows(rows)
+end
+
+-- 会话缓冲批量落库：把一批页级停留按（书，本地日）合并成一行。
+-- 口径与逐页写入一致：duration 相加、event_count 记页数、page/total_pages 取最大，
+-- start_time 取最早（保证落在正确的一天，也保证 FRESH_LOCAL 的 fetched_at 判断不变）。
+function StatsDB.addReadingBurst(rows)
+    if type(rows) ~= "table" or #rows == 0 then return true end
+    local groups, order = {}, {}
+    for i = 1, #rows do
+        local row = rows[i]
+        if StatsDB.valid(row) then
+            local day = os.date("%Y-%m-%d", row.start_time)
+            local key = tostring(row.source_id) .. "\31" .. tostring(row.stable_id) .. "\31" .. day
+            local g = groups[key]
+            if not g then
+                g = {
+                    source_id = row.source_id,
+                    stable_id = row.stable_id,
+                    record_type = "page",
+                    page = 0,
+                    start_time = row.start_time,
+                    duration = 0,
+                    total_pages = 0,
+                    chapter_idx = row.chapter_idx,
+                    chapter_fraction = row.chapter_fraction,
+                    event_count = 0,
+                }
+                groups[key] = g
+                order[#order + 1] = g
+            end
+            g.page = math.max(g.page, tonumber(row.page) or 0)
+            g.start_time = math.min(g.start_time, row.start_time)
+            g.duration = g.duration + (tonumber(row.duration) or 0)
+            g.total_pages = math.max(g.total_pages, tonumber(row.total_pages) or 0)
+            g.event_count = g.event_count + 1
+            g.chapter_idx = row.chapter_idx
+            g.chapter_fraction = row.chapter_fraction
+        end
+    end
+    if #order == 0 then return true end
+    return DB.transaction(function()
+        for i = 1, #order do
+            if not StatsDB.add(order[i]) then return nil end
+        end
+        return true
+    end) == true
+end
+
+-- 手动全量刷新后可显式失效，不必等满 1 小时。
+function StatsDB.invalidateDailyCache()
+    daily_cache = {}
+    daily_order = {}
 end
 
 --- 按天按书聚合某源阅读统计（本地洞察当日书单用），含云端单书按日时长。
@@ -1225,6 +1336,79 @@ end
 --- 标记已被 Source 确认的记录。
 ---@param ids number[]
 ---@return boolean
+-- 无推送通道的源（copymanga 等）没有 pushStatsAsync，脏行永远推不出去；
+-- compactSynced 又只压 sync_status=1 的已同步行，于是页级明细只增不减。
+-- 这里按「书 + 本地日」把 page 脏行原地聚合成一行：duration/event_count 求和、
+-- page/total_pages 取最大、start_time 取最早。保留 record_type='page' 与
+-- sync_status=0，FRESH_LOCAL 判定不变，统计口径与 addReadingBurst 写出的按天行一致。
+-- 做法：每组留最早一行 UPDATE 成聚合值，其余行先 DELETE，避免唯一索引冲突。
+function StatsDB.compactPending(source_id, before_ts, limit)
+    local result, nrows = DB.query(
+        [[SELECT id, stable_id, page, start_time, duration, total_pages,
+                 event_count, chapter_idx, chapter_fraction
+          FROM reading_stats
+          WHERE source_id=? AND sync_status=0 AND record_type='page' AND start_time<?
+          ORDER BY start_time ASC, id ASC LIMIT ?;]],
+        source_id, tonumber(before_ts) or 0, math.max(1, tonumber(limit) or 1000)
+    )
+    if not result or nrows == 0 then return 0 end
+
+    local groups, order, removed = {}, {}, 0
+    for i = 1, nrows do
+        local ts = tonumber(result[4][i]) or 0
+        local day = os.date("%Y-%m-%d", ts)
+        local stable_id = result[2][i] or ""
+        local key = stable_id .. "\31" .. day
+        local group = groups[key]
+        if not group then
+            group = {
+                keeper = tonumber(result[1][i]),
+                stable_id = stable_id,
+                page = 0, start_time = ts, duration = 0, total_pages = 0,
+                event_count = 0, chapter_idx = nil, chapter_fraction = nil,
+                last_seen_ts = ts, extras = {},
+            }
+            groups[key] = group
+            order[#order + 1] = group
+        else
+            group.extras[#group.extras + 1] = tonumber(result[1][i])
+        end
+        group.page = math.max(group.page, tonumber(result[3][i]) or 0)
+        group.start_time = math.min(group.start_time, ts)
+        group.duration = group.duration + (tonumber(result[5][i]) or 0)
+        group.total_pages = math.max(group.total_pages, tonumber(result[6][i]) or 0)
+        group.event_count = group.event_count
+            + math.max(1, tonumber(result[7][i]) or 1)
+        if ts >= group.last_seen_ts then
+            group.last_seen_ts = ts
+            group.chapter_idx = tonumber(result[8][i])
+            group.chapter_fraction = tonumber(result[9][i])
+        end
+    end
+
+    return DB.transaction(function()
+        for _idx, group in ipairs(order) do
+            -- 先删同组其余行，再更新保留行，避开唯一索引 self-conflict。
+            if #group.extras > 0 and not execByIds("DELETE FROM reading_stats", group.extras) then
+                return nil
+            end
+            if not DB.exec(
+                [[UPDATE reading_stats SET page=?, start_time=?, duration=?,
+                    total_pages=?, event_count=?, chapter_idx=?, chapter_fraction=?,
+                    last_time=MAX(last_time, ?)
+                  WHERE id=?;]],
+                group.page, group.start_time, group.duration, group.total_pages,
+                group.event_count, group.chapter_idx, group.chapter_fraction,
+                group.start_time, group.keeper
+            ) then
+                return nil
+            end
+            removed = removed + #group.extras
+        end
+        return removed
+    end)
+end
+
 function StatsDB.markSynced(ids)
     if #ids == 0 then
         return false
