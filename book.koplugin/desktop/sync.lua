@@ -18,8 +18,9 @@ local T = require("ffi/util").template
 
 local Sync = {}
 
--- 打开桌面时后台同步的节流（秒）：统计，以及混合模式下全部源的书架；手动刷新不受限。
-local BACKGROUND_SYNC_INTERVAL = 5 * 60
+-- 打开桌面时后台同步的节流（秒）：统计与书架；手动刷新不受限。
+-- v0.8.1 补齐 v5.4 §4.1：官方默认 5min 会反复扫盘，KPW1 上 1h 足够（桌面层 SYNC_OPEN_INTERVAL 亦为 1h）。
+local BACKGROUND_SYNC_INTERVAL = 60 * 60
 
 ---@type table<string, number> 源 id → 最近一次统计同步尝试时间
 local stats_at = {}
@@ -356,17 +357,34 @@ end
 ---@param from_retry boolean|nil 半联网重试发起：沿用当前重试档位，不重计
 function Sync.open(desktop, from_retry)
     if not from_retry then cancelRetry(desktop) end
-    local is_mixed = mixed()
+    local Stagger = require("http.source_stagger")
+    -- v0.8.1 补齐 v5.4 §4.1：节流对所有模式生效、重试请求不被节流挡住。
+    -- 注意：from_retry 是函数参数，在 Stagger 延迟闭包里天然保持本轮值，无需 v5.4 的模块级标志捕获。
+    -- KPW1 混合兼容：从 v5.2 补回汇总日志，一眼看出本轮调度了哪些源、哪些被小时节流挡掉。
+    local scheduled, throttled = {}, {}
     for _idx, source in ipairs(targets(desktop, true)) do
-        syncStats(desktop, source)
         local last = books_at[source.id]
-        if is_mixed and last and os.time() - last < BACKGROUND_SYNC_INTERVAL then
+        if not from_retry and last and os.time() - last < BACKGROUND_SYNC_INTERVAL then
+            throttled[#throttled + 1] = source.id
             logger.dbg("book shelf refresh skipped", source.id, "throttled")
+            -- 被小时节流挡掉时 stats 仍照常（内部有自己的节流），保持原行为。
+            syncStats(desktop, source)
+        elseif desktop._sync_source_ticks and desktop._sync_source_ticks[source.id] then
+            -- 同源还排在延迟队列里：本轮不重复调度，避免唤醒两次发两遍。
+            logger.dbg("book shelf refresh skipped", source.id, "stagger pending")
         else
-            if is_mixed then books_at[source.id] = os.time() end
-            syncBooks(desktop, source)
+            scheduled[#scheduled + 1] = source.id
+            Stagger.run(desktop, source, function()
+                -- 节流时间戳按真正发请求的时刻记；被取消的任务不留戳，下次唤醒能补上。
+                -- v0.8.1 补齐 v5.4 §4.1：不再用 is_mixed 门控，所有模式都写戳。
+                books_at[source.id] = os.time()
+                syncStats(desktop, source)
+                syncBooks(desktop, source)
+            end)
         end
     end
+    logger.info("book sync open", "run", #scheduled, table.concat(scheduled, ","),
+        "throttled", #throttled, table.concat(throttled, ","))
 end
 
 --- 本地文件有变（远程管理上传 / 删除等）：悄悄重扫本地书籍源，书架不用手动刷新。
@@ -390,6 +408,20 @@ end
 ---@param force boolean|nil
 function Sync.refresh(desktop, force)
     cancelRetry(desktop)
+    -- KPW1 混合兼容：手点刷新走「用户主动」闸门——只要链路在就放行，不受后台退避窗口误伤；
+    -- 链路确实断了才 toast 提示，不静默、不排队堆注定超时的任务。
+    local Reach = require("http.reachability")
+    if not Reach.allowed(true) then
+        logger.info("book manual refresh gate deny", "linkUp", tostring(Reach.linkUp()),
+            "state", Reach.status())
+        require("ui.themes.widgets.toast"):new{
+            text = _("网络不可用，连通性探测未通过，暂不同步"),
+            timeout = 3,
+        }:show()
+        return
+    end
+    -- 重新手点：撤销上一轮还在飞的错峰 timer，避免两轮叠加。
+    require("http.source_stagger").cancelAll(desktop)
     force = force == true
     local source = desktop.source
     if not source then return end
@@ -407,15 +439,19 @@ function Sync.refresh(desktop, force)
         return
     end
     local label = force and _("全量刷新") or _("增量刷新")
+    desktop._sync_manual = true
+    local Stagger = require("http.source_stagger")
     for _idx, target in ipairs(list) do
-        syncStats(desktop, target, true)
-        books_at[target.id] = os.time()
-        syncBooks(desktop, target, {
-            force = force,
-            queued = true,
-            follow = #list == 1,
-            title = target.name .. " · " .. label,
-        })
+        Stagger.run(desktop, target, function()
+            syncStats(desktop, target, true)
+            books_at[target.id] = os.time()
+            syncBooks(desktop, target, {
+                force = force,
+                queued = true,
+                follow = #list == 1,
+                title = target.name .. " · " .. label,
+            })
+        end)
     end
     if #list > 1 then
         local toast = force and _("正在全量同步 %1 个数据源，可在顶栏查看进度")
@@ -430,6 +466,8 @@ end
 ---@param desktop table
 function Sync.onClose(desktop)
     cancelRetry(desktop)
+    -- KPW1 混合兼容：撤销所有在飞的错峰 timer，避免关书回桌面后残留回调。
+    require("http.source_stagger").cancelAll(desktop)
 end
 
 --- 网络恢复：若正等半联网重试，立刻再同步一次（不另开一轮无限重试）。
