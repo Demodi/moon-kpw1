@@ -321,13 +321,11 @@ function Updater:prompt(release, ctx, force)
     self._offered_version = release.version
     local text = self.target.text
     local header = text.header(release, force)
-    local Md2Html = require("convert.md2html")
     local dialog
     dialog = require("ui.themes.widgets.text_viewer"):new{
         title = force and not release.available and _("强制更新") or text.title,
+        -- KPW1 内存优先：更新说明直接纯文本呈现，不构造 HTML 副本。
         text = release.notes and (header .. "\n\n" .. release.notes) or header,
-        html = "<p>" .. Text.xmlEscape(header) .. "</p>" .. Md2Html.toHtml(release.notes),
-        css = Md2Html.CSS,
         buttons = {
             { text = _("稍后"), callback = function() dialog:close() end },
             {

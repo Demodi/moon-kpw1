@@ -502,7 +502,6 @@ function Page.showReadme(desktop, plugin, opts)
     local job, dialog
     local Readme = require("features.marketplace.readme")
     local Viewer = require("features.marketplace.viewer")
-    local Md2Html = require("convert.md2html")
     local function close()
         if closed then return end
         closed = true
@@ -519,11 +518,10 @@ function Page.showReadme(desktop, plugin, opts)
             end
         end
         if item and type(item.text) == "string" and item.text ~= "" then
-            return {
-                text = item.text,
-                html = Md2Html.toHtml(item.text, { link_base = githubLinkBase(active_plugin) }),
-                css = Md2Html.CSS,
-            }
+            -- KPW1 内存优先：README 直接按纯文本呈现。
+            -- 不构造第二份 HTML 字符串，也不让 text_viewer 解析 HTML 树；
+            -- 原始 Markdown 仍逐字可读，峰值内存大幅下降。
+            return { text = item.text }
         end
         local fallback = Catalog.displayDescription(active_plugin)
         if item and type(fallback) == "string" and fallback ~= "" then
@@ -542,7 +540,7 @@ function Page.showReadme(desktop, plugin, opts)
         dialog:setContent(contentFor(item, err))
     end
     local cached = Readme.get(plugin)
-    local initial = cached and contentFor(cached) or { text = _("正在加载 README…"), css = Md2Html.CSS }
+    local initial = cached and contentFor(cached) or { text = _("正在加载 README…") }
     dialog = Viewer.open({
         title = title,
         text = initial.text,
