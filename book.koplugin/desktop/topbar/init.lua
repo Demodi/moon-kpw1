@@ -141,9 +141,15 @@ local ITEMS = {
     {
         id = "wifi",
         label = _("Wi-Fi"), icon = "wifi", bar_icon = "wifi",
+        -- KPW1 混合兼容：从 v5.4 补回每分钟自刷——热点掉线/重连不一定发 NetworkConnected 事件。
+        minute = true,
         events = { NetworkConnected = true, NetworkDisconnected = true },
         read = function()
-            return nil, require("ui/network/manager"):isWifiOn() and "wifi" or "wifi_off"
+            -- KPW1 混合兼容：与闸门同一套链路判定，Wi-Fi 开着但没连路由也显示未连接。
+            if not require("http.reachability").linkUp() then
+                return nil, "wifi_off"
+            end
+            return nil, "wifi"
         end,
     },
     {

@@ -2631,6 +2631,8 @@ return {
     ["此安装包没有 SHA-256 校验值，无法校验文件内容或证明包未被篡改。"] = "This package has no SHA-256 checksum, so file integrity cannot be verified.",
     ["没有可用的 zip 安装包，不能安装。"] = "No zip package available to install.",
     ["浏览并安装月读与 KOReader 插件"] = "Browse and install Moon and KOReader plugins",
+    ["自定义章数"] = "Custom chapter count",
+    ["自定义章数…"] = "Custom chapter count…",
     ["点击此处或右上角刷新按钮，从月读插件市场获取最新目录。"] = "Tap here or the top-right refresh button to load plugins from the Moon store.",
     ["还没有插件列表"] = "No plugin list yet",
     ["这个插件没有可读的 README。"] = "This plugin has no readable README.",

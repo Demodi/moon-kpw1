@@ -62,9 +62,19 @@ end
 ---@return HttpFetchCtx|nil
 ---@return string|nil err
 function Fetch.begin(opts, tag)
-    if not opts.url:find("^http://127%.0%.0%.1[:/]") then
-        if not NetworkMgr:isConnected() then
+    local local_request = opts.url:find("^http://127%.0%.0%.1[:/]") ~= nil
+    if not local_request and not opts.bypass_gate then
+        -- KPW1 混合兼容：链路判定收敛到 reachability.linkUp()（isConnected 为主，
+        -- 取不到时回落 isWifiOn / 默认路由），避免「Wi-Fi 明明连着却说没连」。
+        local Reach = require("http.reachability")
+        if not Reach.linkUp() then
+            logger.info("book.http gate deny", tag, Fetch.safeUrl(opts.url), "link_down")
             return nil, _("网络不可用，请先连接 Wi-Fi")
+        end
+        -- 闸门只拦后台请求的短退避窗口；用户手点 / bypass_gate / 探测一律放行。
+        if not opts.bypass_gate and not opts.user_initiated and not Reach.allowed() then
+            logger.info("book.http gate deny", tag, Fetch.safeUrl(opts.url), "cooldown", Reach.status())
+            return nil, _("网络刚断开，稍后自动重试")
         end
     end
     seq = seq + 1

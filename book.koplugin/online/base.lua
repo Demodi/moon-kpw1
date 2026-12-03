@@ -316,6 +316,19 @@ end
 function Online:ensure()
     if self:fresh() and self:imageReady() then return false end
     if self._retry_at and os.time() < self._retry_at then return false end
+    -- KPW1 混合兼容：连通性闸门——探测期间 / 退避期不入队，队里不堆注定超时的任务。
+    -- 返回 false 与「冷却中」同语义，让 ensureImage 当场用旧图回调，不留悬挂等待。
+    local Reach = require("http.reachability")
+    if not Reach.allowed() then
+        if not self._reach_waiting then
+            self._reach_waiting = true
+            Reach.whenOnline(function(ok)
+                self._reach_waiting = nil
+                if ok then self:ensure() end
+            end)
+        end
+        return false
+    end
     local Tasks = require("workers.tasks")
     local key = "online\0" .. self.name
     local url = self:url()

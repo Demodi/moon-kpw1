@@ -164,6 +164,24 @@ function Request.request(opts, cb)
         end
         Fetch.log(ctx, err or (state.cancelled and "cancelled"), "status", res and res.code or "-",
             "bytes", res and type(res.body) == "string" and #res.body or 0)
+        -- KPW1 混合兼容：从 v5.2 补回失败 INFO（成功不刷屏）。此前只有 dbg，
+        -- 设备 INFO 级别看不到，30s 超时只留裸错，无法判断哪个书源/URL。
+        -- URL 已经是 Fetch.safeUrl() 去参结果，不写 token。
+        if err and not state.cancelled then
+            logger.info("book.http failed", ctx.tag, ctx.method, ctx.url,
+                "ms", require("utils.perf").elapsedMs(ctx.started_at),
+                "status", res and res.code or "-", "error", tostring(err))
+        end
+        -- KPW1 混合兼容：被动学习链路状态（成功刷新在线，连接类错误进短退避）。
+        -- 探测请求自己带 bypass_gate，不能回头污染闸门状态。
+        if not state.cancelled and not opts.bypass_gate
+            and not opts.url:find("^http://127%.0%.0%.1[:/]") then
+            local reported, report_err = pcall(function()
+                local Reach = require("http.reachability")
+                if err then Reach.reportFailure(err) else Reach.reportSuccess() end
+            end)
+            if not reported then logger.warn("book reachability report failed", report_err) end
+        end
         if not state.cancelled then
             Fetch.call("http callback", cb, res, err)
         end
@@ -267,6 +285,8 @@ end
 ---@param cb fun(ok: boolean, err: any, res: table|nil)
 ---@return HttpJob
 function Request.download(opts, dest, cb)
+    -- KPW1 混合兼容：下载都是界面点出来的，按用户手点放行，不被后台退避误杀。
+    if opts.user_initiated == nil then opts.user_initiated = true end
     local state = { cancelled = false }
     local tmp = dest .. ".part"
     local target = dest:match("([^/]+)$") or dest
