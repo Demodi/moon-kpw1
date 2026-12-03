@@ -385,6 +385,28 @@ function Desktop:init()
         self.key_events.DesktopHome = { { "Home" } }
         self.key_events.DesktopMenu = { { "Menu" } }
     end
+-- 回前台扫盘的节流：桌面刚激活时 UI 线程最忙，同步延后跑，且一小时最多一次。
+local SYNC_OPEN_INTERVAL = 3600
+local SYNC_OPEN_DELAY = 3
+
+function Desktop:scheduleSyncOpen()
+    if self.closed or self._sync_open_tick then return end
+    if self._sync_open_at and os.time() - self._sync_open_at < SYNC_OPEN_INTERVAL then return end
+    self._sync_open_tick = function()
+        self._sync_open_tick = nil
+        if self.closed or self.active == false then return end
+        local Reach = require("http.reachability")
+        -- KPW1 混合兼容：走后台排队闸门，与推脏行按 key 逐槽放行，
+        -- 开机那几秒不会和首页联网组件一起冲出去。
+        Reach.whenBackgroundReady("sync_open", function(ok)
+            if not ok or self.closed or self.active == false then return end
+            self._sync_open_at = os.time()
+            Guard.call("desktop.sync.open", Sync.open, self)
+        end)
+    end
+    UIManager:scheduleIn(SYNC_OPEN_DELAY, self._sync_open_tick)
+end
+
     -- 安卓返回键 / Kindle Back：叠层与页内路径在 onDesktopBack；根页广播 Exit 退出 KOReader。
     self.key_events.DesktopBack = { { Device.input.group.Back } }
     -- sendEvent 只打栈顶：手势插件 Dispatcher 动作要落到 FM 的 DeviceListener 等模块。
@@ -403,8 +425,8 @@ function Desktop:activate()
     -- 扩展的前台维护（更新检查、校时等）走桌面 Resume，不在插件 init / 网络回调里抢跑。
     Ext.emit("desktop.activated", self)
     require("desktop.welcome").promptDocs(self)
-    -- 回前台再扫一次（本地 60s / 混合模式 5min 节流）：USB 拷书后唤醒能发现新书。
-    Sync.open(self)
+    -- USB 拷书后唤醒仍会发现新书，但改成延时 + 1 小时节流 + 后台闸门，不再阻塞这次激活。
+    self:scheduleSyncOpen()
 end
 
 Desktop.onResume = Desktop.activate
@@ -441,6 +463,10 @@ function Desktop:destroy()
     } }
     if self.active then self:deactivate() end
     self.closed = true
+    if self._sync_open_tick then
+        UIManager:unschedule(self._sync_open_tick)
+        self._sync_open_tick = nil
+    end
     Sync.onClose(self)
     local stats = self._stats_sync
     self._stats_sync = {}

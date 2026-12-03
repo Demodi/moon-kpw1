@@ -78,14 +78,68 @@ BookPlugin.handleEvent = Guard.wrap("handleEvent", BookPlugin.handleEvent)
 -- ── 插件生命周期 ─────────────────
 
 --- 有网时让有脏行的源推脏行：混合模式是全部启用源，否则只有当前源；没脏行的源不建实例，加载失败的源跳过。
-local function pushDirty()
-    if not require("ui/network/manager"):isConnected() then return end
+local function doPushDirty()
     local SourceBase = require("source.base")
+    local pushed = {}
     for _idx, meta in ipairs(SourceRegistry.syncScope()) do
         local source = SourceBase.hasDirty(meta.id) and SourceRegistry.resolve(meta.id)
-        if source and source:configured() then source:pushDirty() end
+        if source and source:configured() then
+            source:pushDirty()
+            pushed[#pushed + 1] = meta.id
+        end
     end
+    -- KPW1 混合兼容：从 v5.2 补回——此前推脏行完全静默，首屏卡顿时看不出推了几个源。
+    logger.info("book pushDirty done", #pushed, table.concat(pushed, ","))
     require("moon_sync").kick()
+end
+-- KPW1 混合兼容：后台推脏行走连通性排队闸门。开机 0~3 秒 state=unknown 时不冲，
+-- 探测确认在线后按 key 逐槽放行，避免冷启动一批请求同时撞超时拖住主线程。
+local function pushDirty()
+    if not require("http.reachability").linkUp() then return end
+    require("http.reachability").whenBackgroundReady("push_dirty", function(ok)
+        if ok then doPushDirty() end
+    end)
+end
+
+-- 页级明细定期压缩（不依赖网络）：长期断网也把 30 天前已同步明细压成小时桶；
+-- 无推送通道的源（copymanga/fanqie）页级脏行按「书+日」原地压缩（compactPending）。
+local last_compact_at = 0
+local COMPACT_INTERVAL = 6 * 3600
+local compact_tick
+local compact_plugin
+
+local function compactReadingStats()
+    if os.time() - last_compact_at < COMPACT_INTERVAL then return end
+    local ok, err = pcall(function()
+        local StatsDB = require("book.stats_db")
+        local now = os.time()
+        for _idx, meta in ipairs(SourceRegistry.syncScope()) do
+            if meta and meta.id then
+                local count = StatsDB.compactSynced(meta.id, now - 30 * 86400, 1000)
+                if count then logger.dbg("book.stats compacted", meta.id, count) end
+                local source = SourceRegistry.create(meta.id)
+                if source and type(source.pushStatsAsync) ~= "function" then
+                    local pending = StatsDB.compactPending(meta.id, now - 86400, 2000)
+                    if pending and pending > 0 then
+                        logger.dbg("book.stats compacted pending", meta.id, pending)
+                    end
+                end
+            end
+        end
+        last_compact_at = now
+    end)
+    if not ok then logger.warn("book.stats compact failed", err) end
+end
+
+local function rescheduleCompact()
+    if compact_tick then require("ui/uimanager"):unschedule(compact_tick) end
+    compact_tick = function()
+        compact_tick = nil
+        local desktop = compact_plugin and compact_plugin.desktop
+        if desktop and desktop.active and not desktop.closed then compactReadingStats() end
+        rescheduleCompact()
+    end
+    require("ui/uimanager"):scheduleIn(COMPACT_INTERVAL, compact_tick)
 end
 
 --- KOReader 的 Restart 最终是 quit(85)，不广播 Exit。阅读器侧先记下实例，
@@ -126,6 +180,13 @@ local function init(self)
     Guard.call("mem.rss", require("utils.mem").guardDeviceStatus, self.ui and self.ui.devicestatus)
     hookRestart()
     Desktop.startInDataDir(self)
+    compact_plugin = self
+    -- 首跑也走 active 检查：开机若直接进阅读器，不在翻页时做批量压缩。
+    require("ui/uimanager"):scheduleIn(10, function()
+        local desktop = compact_plugin and compact_plugin.desktop
+        if desktop and desktop.active and not desktop.closed then compactReadingStats() end
+    end)
+    rescheduleCompact()
     local started_at = Perf.now()
     require("ui.fonts").onCreate(self.ui)
     Perf.slow("init fonts", started_at)
@@ -155,6 +216,9 @@ end
 function BookPlugin:onResume()
     logger.info("book lifecycle resume")
     Wake.resume()
+    -- Wi-Fi 常「一直连着、只是外网断过又好了」，唤醒不会再发 NetworkConnected：
+    -- 软复位闸门，别让它带着休眠前的离线状态一直卡着。
+    Guard.call("reachability.onResume", require("http.reachability").onResume)
     Wake.timed("tasks.onResume", Guard.call, "tasks.onResume", Tasks.onResume)
     Wake.timed("session.onResume", Guard.call, "session.onResume", Session.onResume, self)
     -- 推脏行要查网络、走远程请求，放到锁屏关闭之后，不阻塞唤醒。
@@ -165,6 +229,8 @@ end
 --- 网络恢复：续跑后台任务、源推脏、阅读目录补刷与 feature 刷新；桌面若在等半联网重试则立刻再同步。
 function BookPlugin:onNetworkConnected()
     logger.info("book lifecycle network_connected")
+    -- WiFi 真正可用了，清掉连通性退避，让被短路的同步尽快恢复。
+    Guard.call("reachability.reset", require("http.reachability").reset)
     Guard.call("tasks.onNetworkConnected", Tasks.onNetworkConnected)
     Guard.call("sources.pushDirty", pushDirty)
     Guard.call("session.onNetworkConnected", Session.onNetworkConnected, self)
