@@ -226,14 +226,69 @@ local function park(task)
     if task.state == "running" then task.attempt = task.attempt - 1 end
     task.state = "waiting"
     if handle then handle:cancel() end
+    scheduleWaitCheck()
+end
+
+-- KPW1 混合兼容：链路恢复后把 waiting 任务自动放回队列，不再干等系统事件。
+-- 用 reachability.linkUp() 与顶栏/闸门同一口径；取不到闸门模块时按"链路在"处理，
+-- 宁可让它重跑失败也不永久悬挂。
+local function checkWaitingLink()
+    wait_check_tick = nil
+    if suspended then return end
+    local has_waiting = false
+    for _idx, task in ipairs(list) do
+        if task.state == "waiting" then has_waiting = true break end
+    end
+    if not has_waiting then return end
+    local ok, up = pcall(function() return require("http.reachability").linkUp() end)
+    if ok and up then
+        logger.info("book tasks link restored, resume waiting")
+        local resumed = false
+        for _idx, task in ipairs(list) do
+            if task.state == "waiting" then
+                task.state = "queued"
+                changed()
+                resumed = true
+            end
+        end
+        if resumed then require("ui/uimanager"):scheduleIn(2, startNext) end
+        return
+    end
+    scheduleWaitCheck()
+end
+
+scheduleWaitCheck = function()
+    if wait_check_tick or suspended then return end
+    wait_check_tick = function()
+        checkWaitingLink()
+    end
+    require("ui/uimanager"):scheduleIn(WAIT_CHECK_INTERVAL, wait_check_tick)
+end
+
+-- park 只在「确属网络类失败 + 链路确实不在」时触发：业务失败（下架 / 4xx）不再误判成断网悬挂。
+local PARK_NETWORK_ERRORS = {
+    "timed out", "timeout", "dns resolv", "could not connect",
+    "network is unreachable", "no route to host", "network is down",
+    "host is unreachable", "connection refused", "网络不可用", "连接超时",
+}
+local function isNetworkFailure(err)
+    local text = tostring(err or ""):lower()
+    for i = 1, #PARK_NETWORK_ERRORS do
+        if text:find(PARK_NETWORK_ERRORS[i], 1, true) then return true end
+    end
+    return false
 end
 
 ---@param task BookTask
 ---@param result table
 local function settle(task, result)
     task.handle = nil
-    if task.restartable and not result.ok
-        and not require("ui/network/manager"):isConnected() then
+    local reach_ok, link_up = pcall(function()
+        return require("http.reachability").linkUp()
+    end)
+    local link_down = reach_ok and link_up == false
+    if task.restartable and not result.ok and link_down
+        and isNetworkFailure(result.err) then
         park(task)
         changed()
         startNext()
