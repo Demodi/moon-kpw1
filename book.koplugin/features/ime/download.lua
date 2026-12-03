@@ -206,7 +206,11 @@ end
 ---@param cb fun(manifest: table|nil, total: number|nil, err: any)
 ---@return CancelHandle
 local function fetchManifest(spec, cb)
-    return Github.get(spec.base_path .. "/manifest.json", { timeout = require("http.timeout").net(1) }, function(body, err)
+    -- KPW1 混合兼容：手动下载词库，不受后台退避窗口约束（v5.4 同类补回）。
+    return Github.get(spec.base_path .. "/manifest.json", {
+        timeout = require("http.timeout").net(1),
+        user_initiated = true,
+    }, function(body, err)
         if err then
             cb(nil, nil, err)
             return

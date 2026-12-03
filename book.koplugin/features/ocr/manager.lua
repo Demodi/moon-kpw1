@@ -55,7 +55,11 @@ end
 ---@param cb fun(items: table[]|nil, err: any)
 ---@return table
 function Manager.catalog(cb)
-    return Github.get(Manager.BASE_PATH .. "/manifest.json", { timeout = require("http.timeout").net(1) }, function(body, err)
+    -- KPW1 混合兼容：手动下载 OCR 数据包，不受后台退避窗口约束（v5.4 同类补回）。
+    return Github.get(Manager.BASE_PATH .. "/manifest.json", {
+        timeout = require("http.timeout").net(1),
+        user_initiated = true,
+    }, function(body, err)
         if not body then cb(nil, err); return end
         local ok, manifest = pcall(JSON.decode, body)
         -- 解析器报错是内部细节（清单被 CDN 换成 HTML 页时就会触发），

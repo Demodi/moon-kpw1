@@ -66,7 +66,11 @@ end
 ---@param cb fun(items: table[]|nil, err: any)
 ---@return table
 function Manager.catalog(cb)
-    return Github.get(BASE_PATH .. "/manifest.json", { timeout = require("http.timeout").net(1) }, function(body, err)
+    -- KPW1 混合兼容：手动下载词典，不受后台退避窗口约束（v5.4 同类补回）。
+    return Github.get(BASE_PATH .. "/manifest.json", {
+        timeout = require("http.timeout").net(1),
+        user_initiated = true,
+    }, function(body, err)
         if not body then cb(nil, err); return end
         local ok, manifest = pcall(JSON.decode, body)
         if not ok then cb(nil, manifest); return end
