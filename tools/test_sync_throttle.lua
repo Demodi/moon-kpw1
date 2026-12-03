@@ -29,8 +29,23 @@ end
 package.preload["ui/network/manager"] = function()
     return { isConnected = function() return NET_OK end }
 end
+-- v5.4 移植后 sync.lua 依赖这两个模块：测试里直接放行，专测节流本身。
+package.preload["http.reachability"] = function()
+    return {
+        allowed = function() return NET_OK end,
+        linkUp = function() return NET_OK end,
+        status = function() return NET_OK and "online" or "link_down" end,
+    }
+end
+package.preload["http.source_stagger"] = function()
+    return {
+        delayFor = function() return 0 end,
+        run = function(_desktop, _source, fn) fn() end,
+        cancelAll = function() end,
+    }
+end
 package.preload["ui/uimanager"] = function()
-    return { scheduleIn=function() end, unschedule=function() end, nextTick=function(f) f() end }
+    return { scheduleIn=function(_s, fn) if fn then fn() end end, unschedule=function() end, nextTick=function(f) f() end }
 end
 package.preload["ui.themes.widgets.toast"] = function()
     return { new = function() return { show=function() end, close=function() end } end }

@@ -68,9 +68,18 @@ local shared = {
     ["utils.settings"] = { get = function() return {} end },
 }
 
--- 0.8.4 适配：官方用 NetworkMgr:isConnected() 判链路，无 http.reachability 模块
+-- 0.8.4 + v5.4 移植适配：闸门已改为 http.reachability.linkUp()，
+-- 同时保留 ui/network/manager 的 mock 供模块内其它代码路径使用。
 package.preload["ui/network/manager"] = function() return Reach end
 package.preload["ui.network.manager"] = function() return Reach end
+package.preload["http.reachability"] = function()
+    return {
+        linkUp = function()
+            if REQUIRE_FAIL then error("simulated network state error") end
+            return LINK_UP
+        end,
+    }
+end
 for name, mod in pairs(shared) do
     package.preload[name] = function() return mod end
 end
