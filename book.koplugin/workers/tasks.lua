@@ -95,7 +95,12 @@ local watchers = {}
 local change_scheduled = false
 --- 休眠中：restartable 任务不启动。
 local suspended = false
-
+-- KPW1 混合兼容：从 v5.3 补回 waiting（"等待网络"）任务的链路自检。
+-- Wi-Fi 一直连着、外网断过又好了不会再发 NetworkConnected，用户不唤醒就永远停在 waiting。
+-- 休眠时 UIManager 的 timer 本就停摆，这里再显式判 suspended，双保险。
+local WAIT_CHECK_INTERVAL = 10
+local wait_check_tick = nil
+local scheduleWaitCheck
 --- 缓存和下载在跑 / 排队 / 退避、AI 分析 / 转换 / 同步在执行时不让 KOReader 自动休眠；waiting（等网络 / 唤醒）不算，否则永远睡不下去。
 --- 词库这种下载要几分钟，休眠会掐掉 Wi-Fi，进度停在当时的字节上。
 --- passive 任务自己的 `hold()` 说「先别撑」（例如队列因空间不足暂停）时同样放行。
@@ -350,6 +355,11 @@ end
 function Tasks.onSuspend()
     logger.info("book tasks suspend, pause_auto_suspend", tasks_awake, "unfinished", #list)
     suspended = true
+    -- 休眠期间 UIManager 停摆，清掉自检 timer；waiting 由 onResume 统一 requeue。
+    if wait_check_tick then
+        require("ui/uimanager"):unschedule(wait_check_tick)
+        wait_check_tick = nil
+    end
     for _idx, task in ipairs(list) do
         if task.restartable and task.state == "running" then
             park(task)
@@ -361,13 +371,20 @@ end
 --- 唤醒：waiting 放回队列按原顺序续跑。仍未联网时会再次失败回到 waiting，代价是一次立即失败的请求。
 function Tasks.onResume()
     suspended = false
+    local resumed = false
     for _idx, task in ipairs(list) do
         if task.state == "waiting" then
             task.state = "queued"
             changed()
+            resumed = true
         end
     end
-    startNext()
+    if resumed then
+        -- 唤醒后不把排队任务一次全放：留 2 秒给 UI 和屏幕刷新，减少"唤醒就卡"。
+        require("ui/uimanager"):scheduleIn(2, startNext)
+    else
+        startNext()
+    end
 end
 
 --- 联网：与唤醒相同，放行等网络的任务。
