@@ -5,8 +5,9 @@
 """
 import os
 import sys
+import time
 from pathlib import Path
-from zipfile import ZipFile, ZIP_DEFLATED
+from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 ROOT = Path(__file__).resolve().parent.parent
 version = sys.argv[1]
@@ -43,10 +44,27 @@ def normalized(rel):
 lua_rels = sorted({normalized(rel) for rel, _ in files if rel.suffix == ".lua"})
 manifest = "\n".join(m for m in lua_rels if m not in ("main", "_meta")) + "\n"
 
+# 行尾归一：仓库里存 LF，Windows 工作区可能被 core.autocrlf 转成 CRLF。
+# 不归一会出现「同一个包里一半 LF 一半 CRLF」，也让打包结果随本机 git 配置漂移。
+TEXT_SUFFIXES = {".lua", ".js", ".json", ".txt", ".css", ".html"}
+
+
+def zipinfo_for(rel, path):
+    st = path.stat()
+    info = ZipInfo(f"{name}/{rel.as_posix()}", date_time=time.localtime(st.st_mtime)[:6])
+    info.external_attr = (st.st_mode & 0xFFFF) << 16
+    info.compress_type = ZIP_DEFLATED
+    return info
+
+
 out.parent.mkdir(parents=True, exist_ok=True)
 with ZipFile(out, "w", ZIP_DEFLATED, compresslevel=6) as zf:
     for rel, path in files:
-        zf.write(path, f"{name}/{rel.as_posix()}")
+        if path.suffix.lower() in TEXT_SUFFIXES:
+            data = path.read_bytes().replace(b"\r\n", b"\n")
+            zf.writestr(zipinfo_for(rel, path), data)
+        else:
+            zf.write(path, f"{name}/{rel.as_posix()}")
     zf.writestr(f"{name}/bookversion.lua", f'return "{version}"\n')
     zf.writestr(f"{name}/manifest.txt", manifest)
 
