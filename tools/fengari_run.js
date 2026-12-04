@@ -41,6 +41,13 @@ if (moduleFile) {
   lua.lua_pushlstring(L, modBuf, modBuf.length);
   lua.lua_setglobal(L, to_luastring('CHAPTER_SRC'));
 }
+// 可选第二个模块源码（测试需要同时加载模块与其依赖时用）
+const secondFile = process.argv[4];
+if (secondFile) {
+  const secondBuf = fs.readFileSync(secondFile);
+  lua.lua_pushlstring(L, secondBuf, secondBuf.length);
+  lua.lua_setglobal(L, to_luastring('SECOND_SRC'));
+}
 const src = fs.readFileSync(file, 'utf8');
 const rc = lauxlib.luaL_loadbuffer(L, to_luastring(src), to_luastring('@' + file));
 if (rc !== lua.LUA_OK) { console.error('LOAD ERR:', to_jsstring(lua.lua_tostring(L, -1))); process.exit(1); }
