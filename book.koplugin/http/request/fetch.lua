@@ -53,6 +53,7 @@ end
 ---@field url string 已脱敏
 ---@field started_at number
 ---@field loop table 已占泵的自建 ioloop，结束时必须 Turbo.release()
+---@field degraded boolean|nil 半联网（链路在、退避中）：手点请求放行，但走短超时快速失败
 
 --- 开一次请求：查网络、编号、记日志、占泵。失败返回 nil, err（未占泵，不要 release）。
 --- 只看网卡状态：isOnline 会在 UI 线程同步解析 DNS，每个请求都卡一次界面。
@@ -78,7 +79,20 @@ function Fetch.begin(opts, tag)
         end
     end
     seq = seq + 1
-    local ctx = { id = seq, tag = tag, method = opts.method or "GET", url = Fetch.safeUrl(opts.url), started_at = Perf.now() }
+    -- 半联网（有 IP / 有路由，但真实请求刚失败过）：手点请求按 allowed() 放行，
+    -- 但这里打标记，让 Fetch.options 把 60s/40s 的默认超时压到 12s/5s。
+    -- 不压 unknown 与 online，开机首次请求和正常大文件下载完全不受影响。
+    local degraded = false
+    if not local_request and not opts.bypass_gate then
+        local ok, value = pcall(function()
+            return require("http.reachability").degraded()
+        end)
+        degraded = ok and value == true
+    end
+    local ctx = { id = seq, tag = tag, method = opts.method or "GET", url = Fetch.safeUrl(opts.url), started_at = Perf.now(), degraded = degraded }
+    if degraded then
+        logger.info("book.http degraded timeout", ctx.id, tag, ctx.url)
+    end
     logger.dbg(tag .. " start", ctx.id, ctx.method, ctx.url)
     local loop, err = Turbo.acquire()
     if not loop then
@@ -151,7 +165,7 @@ end
 ---@param opts HttpRequest
 ---@param timeout_ratio number
 ---@return table
-function Fetch.options(opts, timeout_ratio)
+function Fetch.options(opts, timeout_ratio, ctx)
     local user = opts.auth_username
     local auth = user and user ~= "" and {
         Authorization = "Basic " .. Text.base64Encode(user .. ":" .. (opts.auth_password or "")),
@@ -159,6 +173,12 @@ function Fetch.options(opts, timeout_ratio)
     local user_agent = Fetch.getHeader(opts.headers, "User-Agent")
     -- 超时 = 「网络超时」× 倍率（调用方已换算的原样用），规则见 http/timeout.lua。
     local request_timeout, connect_timeout = require("http.timeout").resolve(opts, timeout_ratio)
+    -- 半联网快速失败：只压本机判定为「链路在但外网不通」的这一段，
+    -- 显式传了 timeout 的调用方（AI / 轮询等知道自己在做什么）仍原样尊重。
+    if ctx and ctx.degraded and opts.timeout == nil then
+        request_timeout = math.min(request_timeout, 12)
+        connect_timeout = math.min(connect_timeout, 5)
+    end
     local origin_host = (opts.url:match("^%a[%w+.-]*://([^/?#]*)") or ""):gsub("^.*@", ""):gsub(":%d+$", ""):lower()
     return {
         method = opts.method or "GET",

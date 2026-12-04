@@ -37,6 +37,17 @@ function Stream.open(opts, handlers)
         state.client = nil
         err = state.data_err or err
         Fetch.log(ctx, err, "bytes", received)
+        -- 与 Request.request 的 settle 对齐：流式失败也被动学习链路状态。
+        -- 此前大文件/SSE 走这条路径，超时不进退避，闸门会持续放行后续请求反复吃满 60s。
+        -- 业务回调自身的错误（"stream callback failed"）会被 isNetworkError 过滤，不会误判断网。
+        if not state.cancelled and not opts.bypass_gate
+            and not opts.url:find("^http://127%.0%.0%.1[:/]") then
+            local reported, report_err = pcall(function()
+                local Reach = require("http.reachability")
+                if err then Reach.reportFailure(err) else Reach.reportSuccess() end
+            end)
+            if not reported then logger.warn("book reachability report failed", report_err) end
+        end
         if handlers.on_done then Fetch.call("http stream", handlers.on_done, err) end
         Turbo.release()
     end
@@ -132,7 +143,7 @@ function Stream.open(opts, handlers)
             end, self, onChunk, state)
         end
 
-        local fetched, future = pcall(client.fetch, client, opts.url, Fetch.options(opts, 6))
+        local fetched, future = pcall(client.fetch, client, opts.url, Fetch.options(opts, 6, ctx))
         if not fetched then
             return finish(future)
         end

@@ -207,7 +207,7 @@ function Request.request(opts, cb)
             end
             Fetch.streamBody(client, file)
         end
-        local fetched, future = pcall(client.fetch, client, opts.url, Fetch.options(opts, 1))
+        local fetched, future = pcall(client.fetch, client, opts.url, Fetch.options(opts, 1, ctx))
         if not fetched then
             settle(nil, future)
             return

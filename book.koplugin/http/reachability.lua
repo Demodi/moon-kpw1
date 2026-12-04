@@ -438,6 +438,15 @@ function Reachability.onResume()
     end
 end
 
+-- 半联网标记：链路在（有 IP / 有默认路由），但真实请求刚失败过、还在退避窗口内。
+-- 这个状态下用户手点请求仍按 allowed() 放行（不能把人的操作拦掉），
+-- 但请求本身必须快速失败：默认 60s 整包 / 40s 连接超时在 KPW1 上就是肉眼可见的假死。
+-- 只压这一段的超时，state=unknown（开机第一次）或 online 时一律不动，避免误伤正常下载。
+function Reachability.degraded()
+    return Reachability.linkUp() and state == "offline"
+        and now() - offline_at < cooldown()
+end
+
 -- 给顶栏/设置页/日志用的可读状态。
 function Reachability.status()
     if not Reachability.linkUp() then return "link_down" end
