@@ -476,7 +476,7 @@ local function requestChapter(chapter, idx, opts)
         -- KPW1 混合兼容：提示没弹（400ms 内切完的快路径）时这行纯属白刷一整屏，
         -- 跳过；计时器一并撤掉，马上要阻塞打开新文档，晚到的提示也没机会画出来。
         cancelNoticeTick()
-        if notice_shown and UIManager.forceRePaint then
+        if notice_shown and transition_notice and UIManager.forceRePaint then
             UIManager:forceRePaint()
         end
         UIManager:nextTick(function()
