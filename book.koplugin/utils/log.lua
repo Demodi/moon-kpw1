@@ -147,14 +147,14 @@ local BOOT_LOGO = [[
              月读 · Moon
 ]]
 
---- 构建变体：我们的移植包在版本号里带 v54-port，官方包没有。
+--- 构建变体：我们的包在版本号里带 -optimized（旧包为 -v54-port），官方包是裸版本号。
 --- 显式写出来，切日志的人不用靠文件来源猜是不是优化版。
 ---@return string version, string variant, string note
 local function buildInfo()
     local version = tostring(require("bookversion"))
     local low = version:lower()
     if low:find("v54%-port", 1, false) or low:find("optimized", 1, false) then
-        return version, "optimized", "v5.4 全链移植 / 0.8.4 原版基线"
+        return version, "optimized", "v5.4 全链移植 + 上游 main 合并"
     end
     return version, "upstream", "官方原版"
 end
