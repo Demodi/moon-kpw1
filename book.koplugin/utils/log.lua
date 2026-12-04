@@ -4,9 +4,10 @@ Book 独立文件日志。
 同一天内重启继续追加日志，跨天首次启动时清空旧日志；后续日志积攒 10 条后经 nextTick
 批量追加到 $DATA/.moon/book.log。
 
-进程启动时 main.lua 调 `boot` 先写字符串 logo，再写一行版本、设备与启动模式。
+进程启动时 main.lua 调 `boot` 先写字符串 logo，再写一行版本、设备与启动模式；
+另外单独写一行构建变体（optimized / upstream），让排障的人不用猜装的是不是优化版。
 info / warn / error 始终写入 book.log；dbg 为空操作（调用点可保留，避免把高频痕迹写进日志）。
-不镜像到 KOReader `logger` / crash.log。
+日常日志不镜像到 KOReader crash.log；只有启动版本行同步一行过去——切 crash.log 时也能看到。
 
 @module koplugin.book.utils.log
 --]]
@@ -146,13 +147,32 @@ local BOOT_LOGO = [[
              月读 · Moon
 ]]
 
+--- 构建变体：我们的移植包在版本号里带 v54-port，官方包没有。
+--- 显式写出来，切日志的人不用靠文件来源猜是不是优化版。
+---@return string version, string variant, string note
+local function buildInfo()
+    local version = tostring(require("bookversion"))
+    local low = version:lower()
+    if low:find("v54%-port", 1, false) or low:find("optimized", 1, false) then
+        return version, "optimized", "v5.4 全链移植 / 0.8.4 原版基线"
+    end
+    return version, "upstream", "官方原版"
+end
+
 --- 启动横幅：先写字符串 logo，再写月读 / KOReader 版本、设备与启动模式。
 --- logo 为原始块，元数据行仍走 BOOT，方便检索。
 function Log.boot()
     writeRaw(BOOT_LOGO)
-    write("BOOT", "moon", require("bookversion"), "koreader", require("version"):getShortVersion(),
+    local version, variant, note = buildInfo()
+    write("BOOT", "moon", version, "variant", variant, "koreader", require("version"):getShortVersion(),
         "device", require("device").model,
         "startup_mode", require("utils.mem").startupMode())
+    write("INFO", "moon build", version, variant, note)
+    -- 排障常常只切 crash.log，这里同步一行启动版本，其余日志仍不镜像。
+    local ok, ko_err = pcall(function()
+        require("logger").info("moon build", version, variant, note)
+    end)
+    if not ok then write("WARN", "moon build line to crash.log failed", tostring(ko_err)) end
     Log.flush()
 end
 
